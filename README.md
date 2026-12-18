@@ -1,5 +1,6 @@
 # Kaggle Autopilot
 
+[![CI](https://github.com/VaradHajare/Kaggle-Autopilot/actions/workflows/ci.yml/badge.svg)](https://github.com/VaradHajare/Kaggle-Autopilot/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white)
 ![LightGBM](https://img.shields.io/badge/LightGBM-2E8B57)
@@ -204,9 +205,9 @@ flowchart TD
 | Model Selection | LLM-ranked models, filtered plus GBM hard rule, neural gate | yes |
 | Pruning | Importance probe, prune to `max_features` | no |
 | Training | Optuna search per model; deferred encodings fit **in-fold** | no |
-| Ensembling | Weighted avg / rank avg / stacking (fold-averaged test preds) | yes |
-| Submission | Map predictions to sample format, post-process, validate | no |
-| Leaderboard | Submit best file, poll for public score | no |
+| Ensembling | Hill-climbed weighted avg / rank avg (AUC only) / stacking; binary-label threshold tuning | yes |
+| Submission | Map predictions to sample format, decode class labels, post-process, validate | no |
+| Leaderboard | Submit best file (never re-submits an already-scored file), poll for public score | no |
 | Iteration | Re-enter a specific earlier phase if a trigger fires | no |
 
 ---
@@ -298,10 +299,25 @@ enforced in [agent/tools/ensembler.py](agent/tools/ensembler.py):
   fit on.
 - The full-train models are never used for stacking inference.
 
-The other blending strategies (`weighted_average`, a softmax over CV scores;
-`rank_average`, the mean of percentile ranks; and `none`, which picks the single
-best model) are simpler and used as robust fallbacks when stacking inputs are
-unusable or there are too few models.
+The other blending strategies are simpler and serve as robust fallbacks when
+stacking inputs are unusable or there are too few models:
+
+- `weighted_average`: weights come from greedy forward ensemble selection with
+  replacement (Caruana et al., 2004), scored with the competition metric on the
+  OOF predictions. It starts from the best single model and keeps adding
+  whichever model (repeats allowed) most improves the blend. Unlike a softmax
+  over raw CV scores, this does not depend on the metric's scale (RMSE in the
+  tens of thousands behaves like AUC near 0.8), a useless model gets zero
+  weight, and a weaker but *diverse* model still earns some.
+- `rank_average`: the mean of percentile ranks. Ranks are not probabilities, so
+  this is only allowed when the metric scores ordering (AUC). For any other
+  metric it falls back to `weighted_average`.
+- `none`: picks the single best model.
+
+For binary **accuracy / F1** metrics, Phase 6 also tunes the probability
+cut-off on the blended OOF predictions (grid 0.05 to 0.95; ties keep 0.5) and
+Phase 7 applies it when converting probabilities to labels. The run log records
+the tuned threshold and the blend score at 0.5 next to it.
 
 ---
 
@@ -461,8 +477,9 @@ system does not do yet.
 - **Feature pruning sees the whole training set.** The importance probe (Phase 5a)
   uses the target on all training rows before the CV loop starts. The effect is
   usually small, but it is selection leakage.
-- **Blend selection reuses OOF predictions.** Weights and the stacking
-  meta-learner are chosen on the same OOF predictions the blend is scored on.
+- **Blend selection reuses OOF predictions.** Hill-climbed weights, the
+  stacking meta-learner, and the binary decision threshold are chosen on the
+  same OOF predictions the blend is scored on.
 - **The iteration loop uses public leaderboard feedback.** The "LB disagrees with
   CV" trigger feeds public LB information back into modeling, which invites
   public-LB overfitting. The small `max_iterations` default limits this but does
@@ -484,13 +501,18 @@ system does not do yet.
   floor
 - [ ] Adversarial validation to detect train/test distribution shift
 - [ ] `GroupKFold` support and duplicate-row detection in EDA
-- [ ] Metric-aware behavior: optimize the competition's actual metric, tune
-  decision thresholds for F1-style metrics
+- [x] Tune decision thresholds for binary accuracy / F1 metrics
+- [x] Metric-driven blend weights (Caruana ensemble selection) instead of a
+  scale-dependent softmax over CV scores
+- [ ] Metric-aware behavior: optimize the competition's actual metric (e.g.
+  RMSLE, MAP@k) rather than the closest built-in one
 - [ ] Multi-seed averaging for the final models
 - [ ] Native structured output (JSON schema or tool calling) with Pydantic
   validation of LLM decisions, replacing prompt-level JSON enforcement
 - [ ] Parallel model training and a wall-clock budget that spans all phases
-- [ ] Docker image and a CI workflow that runs the test suite and coverage gate
+- [x] CI workflow that runs the test suite and coverage gate
+  ([.github/workflows/ci.yml](.github/workflows/ci.yml))
+- [ ] Docker image
 
 Scope is currently tabular competitions (classification and regression). Image,
 text-only, and sequence competitions are out of scope.
@@ -523,7 +545,7 @@ this repo to the work it is based on.
 | **Forward-chaining CV for temporal data** | `TimeSeriesSplit` when `is_time_series` | Bergmeir & Benítez, *On the use of cross-validation for time series predictor evaluation*, Information Sciences, 2012. [doi:10.1016/j.ins.2011.12.028](https://doi.org/10.1016/j.ins.2011.12.028) |
 | **Permutation feature importance for pruning** | `probe_feature_importance` fallback | Breiman (2001, above); Altmann et al., *Permutation importance: a corrected feature importance measure*, Bioinformatics 2010. [doi:10.1093/bioinformatics/btq134](https://doi.org/10.1093/bioinformatics/btq134) |
 | **TF-IDF + truncated SVD (LSA) for text features** | `tfidf_svd` immediate op | Deerwester et al., *Indexing by Latent Semantic Analysis*, JASIS 1990. DOI: `10.1002/(SICI)1097-4571(199009)41:6<391::AID-ASI1>3.0.CO;2-9` |
-| **Rank averaging of model outputs** | `ensembler.rank_average` | Caruana et al., *Ensemble Selection from Libraries of Models*, ICML 2004. [doi:10.1145/1015330.1015432](https://doi.org/10.1145/1015330.1015432) |
+| **Ensemble selection (hill climbing) and rank averaging** | `ensembler.hill_climb_weights`, `ensembler.rank_average` | Caruana et al., *Ensemble Selection from Libraries of Models*, ICML 2004. [doi:10.1145/1015330.1015432](https://doi.org/10.1145/1015330.1015432) |
 | **LLM-as-orchestrator / tool-using agent loop** | `orchestrator` + `llm.call_json` | Yao et al., *ReAct: Synergizing Reasoning and Acting in Language Models*, ICLR 2023. [arXiv:2210.03629](https://arxiv.org/abs/2210.03629) |
 | **Autonomous ML pipeline construction (AutoML lineage)** | overall agent design | Feurer et al., *Efficient and Robust Automated Machine Learning (auto-sklearn)*, NeurIPS 2015. [paper](https://papers.nips.cc/paper/2015/hash/11d0e6287202fced83f79975ec59a3a6-Abstract.html) |
 
@@ -543,8 +565,12 @@ pytest tests/test_trainer.py -v                        # one module
 pytest tests/test_eda.py::test_timeseries_detection -v # one test
 ```
 
-Tests run entirely against mocked Kaggle/LLM APIs, with no credentials or network
-needed. The testing rule is contractual: no phase logic, tool module, or
+Tests run entirely against mocked Kaggle/LLM APIs and bundled scikit-learn
+datasets, with no credentials or network needed. CI
+([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the suite on Python
+3.11 and 3.13 with `uv sync --locked`, so a `uv.lock` that has drifted from
+`pyproject.toml` fails the build. After changing dependencies, run `uv lock` and
+commit the result. The testing rule is contractual: no phase logic, tool module, or
 `RunState` schema change merges without a corresponding test, and leakage is
 tested directly (deferred ops must raise `DeferredOpError` outside the fold
 context). Any change to phase ordering updates

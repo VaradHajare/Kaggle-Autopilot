@@ -1,8 +1,8 @@
 """Phase 5 trainer: metrics, CV, full train loop on sklearn toy datasets,
 in-fold deferred encoding, early stopping, and the importance probe.
 
-Per FIX F1 the regression fixture is california_housing (boston was removed in
-scikit-learn 1.2).
+Per FIX F1 the regression fixture is diabetes: it ships with scikit-learn, so
+the suite runs offline (boston was removed in scikit-learn 1.2).
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.datasets import fetch_california_housing, load_iris, make_classification
+from sklearn.datasets import load_diabetes, load_iris, make_classification
 from sklearn.model_selection import KFold, StratifiedKFold, TimeSeriesSplit
 
 from agent.config import load_model_search_spaces
@@ -79,8 +79,8 @@ def test_train_model_binary(tmp_path):
 
 
 # ----------------------------------------------------------------- regression
-def test_train_model_regression_california(tmp_path):
-    data = fetch_california_housing()
+def test_train_model_regression_diabetes(tmp_path):
+    data = load_diabetes()
     idx = np.arange(300)
     X = pd.DataFrame(data.data[idx], columns=data.feature_names)
     y = pd.Series(data.target[idx])
@@ -244,3 +244,71 @@ def test_probe_importance_sorted(tmp_path):
     imp = tr.probe_feature_importance("LGBMClassifier", X, y, task_kind="classification")
     assert list(imp.index) == list(imp.sort_values(ascending=False).index)
     assert len(imp) == 6
+
+
+# ----------------------------------------------------------------- target encoding
+def test_encode_target_string_labels_sorted_codes():
+    y = pd.Series(["yes", "no", "yes", "maybe"])
+    enc, classes = tr.encode_target(y, "classification")
+    assert classes == ["maybe", "no", "yes"]
+    assert enc.tolist() == [2, 1, 2, 0]
+    assert enc.dtype.kind == "i"
+
+
+def test_encode_target_bool_labels():
+    enc, classes = tr.encode_target(pd.Series([True, False, True]), "classification")
+    assert classes == [False, True]
+    assert enc.tolist() == [1, 0, 1]
+
+
+def test_encode_target_regression_passthrough():
+    enc, classes = tr.encode_target(pd.Series([1, 2.5, 3]), "regression")
+    assert classes == []
+    assert enc.dtype == float
+
+
+def test_string_labels_train_with_xgboost_after_encoding(tmp_path):
+    """Raw string labels make XGBoost reject every trial and break accuracy
+    scoring (int predictions vs str truth). Encoded codes must work for both."""
+    X_np, y_int = make_classification(n_samples=200, n_features=5, random_state=0)
+    X = pd.DataFrame(X_np, columns=[f"f{i}" for i in range(5)])
+    y_raw = pd.Series(np.where(y_int == 1, "yes", "no"))
+    y, _ = tr.encode_target(y_raw, "classification")
+    art = tr.train_model(
+        name="XGBClassifier", space={}, X=X, y=y, raw_train=X,
+        X_test=None, raw_test=None, deferred_ops=[], task_kind="classification",
+        metric=tr.resolve_metric("accuracy", "classification"),
+        cv=tr.make_cv("classification", False, 3, 0), models_dir=tmp_path,
+        n_trials=1, timeout=None,
+    )
+    assert art.cv_result.oof_score > 0.7
+
+
+# ----------------------------------------------------------------- threshold tuning
+def test_tune_threshold_improves_f1_on_shifted_probabilities():
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, size=400)
+    # Well-ranked but under-confident probabilities: positives sit around 0.35.
+    oof = np.clip(np.where(y == 1, 0.35, 0.10) + rng.normal(0, 0.05, 400), 0, 1)
+    metric = tr.resolve_metric("f1", "classification")
+    t, s = tr.tune_threshold(metric, y, oof)
+    assert t < 0.5
+    assert s > metric.score(y, oof)
+
+
+def test_tune_threshold_noop_for_auc_and_multiclass():
+    y = np.array([0, 1, 0, 1])
+    oof = np.array([0.1, 0.9, 0.2, 0.8])
+    t, s = tr.tune_threshold(tr.resolve_metric("auc", "classification"), y, oof)
+    assert t == 0.5 and s == 1.0
+    proba = np.eye(3)[[0, 1, 2, 1]]
+    t, _ = tr.tune_threshold(tr.resolve_metric("accuracy", "classification"),
+                             np.array([0, 1, 2, 1]), proba)
+    assert t == 0.5
+
+
+def test_tune_threshold_keeps_default_when_already_optimal():
+    y = np.array([0, 0, 1, 1])
+    oof = np.array([0.1, 0.2, 0.8, 0.9])  # every cut in (0.2, 0.8) is perfect
+    t, s = tr.tune_threshold(tr.resolve_metric("accuracy", "classification"), y, oof)
+    assert t == 0.5 and s == 1.0

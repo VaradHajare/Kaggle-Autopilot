@@ -2,6 +2,18 @@
 
 Strategies: weighted average, rank average, stacking, or none.
 
+Weighted average (default): blend weights come from greedy forward ensemble
+selection with replacement (Caruana et al., ICML 2004), scored with the
+competition metric on the OOF predictions. Unlike a softmax over raw CV scores
+this does not depend on the metric's scale (AUC 0.80 vs 0.81 and RMSE 30000 vs
+31000 behave the same) and it rewards diversity: a weaker model that corrects
+the stronger one's errors still earns weight. Softmax weighting remains as the
+fallback when no scoring function is supplied.
+
+Rank average is only valid for ranking metrics (AUC): it turns predictions into
+percentile ranks, which are not probabilities and must not be thresholded or
+fed to logloss.
+
 Stacking (corrected two-level CV scheme):
   - Meta-learner TRAIN features = the OOF prediction matrix from the k-fold models
     (no row ever sees its own training prediction).
@@ -11,6 +23,8 @@ Stacking (corrected two-level CV scheme):
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import numpy as np
 from scipy.stats import rankdata
@@ -28,6 +42,49 @@ def softmax_weights(scores: list[float], higher_is_better: bool) -> np.ndarray:
 
 def weighted_average(arrays: list[np.ndarray], weights: np.ndarray) -> np.ndarray:
     return sum(w * a for w, a in zip(weights, arrays))
+
+
+def hill_climb_weights(
+    oof_list: list[np.ndarray],
+    y: np.ndarray,
+    score_fn: Callable[[np.ndarray, np.ndarray], float],
+    higher_is_better: bool,
+    *,
+    max_rounds: int = 50,
+    tol: float = 1e-7,
+) -> np.ndarray:
+    """Greedy forward ensemble selection with replacement (Caruana et al. 2004).
+
+    Start from the best single model; each round add the model (repeats allowed)
+    whose inclusion most improves the metric of the running average. Stop when no
+    addition improves by more than `tol` or after `max_rounds`. Weights are the
+    selection counts, normalized to sum to 1. Works for 1D (binary / regression)
+    and 2D (multiclass probability) predictions.
+    """
+    oofs = [np.asarray(o, dtype=float) for o in oof_list]
+    n = len(oofs)
+    if n == 1:
+        return np.ones(1)
+
+    def better(a: float, b: float) -> bool:
+        return (a > b + tol) if higher_is_better else (a < b - tol)
+
+    solo = [score_fn(y, o) for o in oofs]
+    first = int(np.argmax(solo) if higher_is_better else np.argmin(solo))
+    counts = np.zeros(n, dtype=int)
+    counts[first] = 1
+    running = oofs[first].copy()
+    best = solo[first]
+    for _ in range(max_rounds):
+        k = counts.sum()
+        cand_scores = [score_fn(y, (running * k + o) / (k + 1)) for o in oofs]
+        j = int(np.argmax(cand_scores) if higher_is_better else np.argmin(cand_scores))
+        if not better(cand_scores[j], best):
+            break
+        counts[j] += 1
+        running = (running * k + oofs[j]) / (k + 1)
+        best = cand_scores[j]
+    return counts / counts.sum()
 
 
 def rank_average(arrays: list[np.ndarray]) -> np.ndarray:
@@ -99,8 +156,15 @@ def run_ensemble(
     higher_is_better: bool,
     seed: int = 42,
     n_splits: int = 5,
+    score_fn: Callable[[np.ndarray, np.ndarray], float] | None = None,
+    rank_safe: bool = True,
 ) -> tuple[str, np.ndarray, np.ndarray]:
     """Dispatch to a strategy. Returns (method_used, blended_oof, test_pred).
+
+    `score_fn(y, preds)` is the competition metric; when given, weighted-average
+    weights come from `hill_climb_weights`, otherwise from a softmax over
+    `scores`. `rank_safe` must be False unless the metric only cares about
+    ordering (AUC) — rank averaging is then refused.
 
     Falls back to weighted average if stacking/rank inputs are unusable.
     """
@@ -110,7 +174,7 @@ def run_ensemble(
         )
         return "stacking", oof_meta, test_pred
 
-    if method == "rank_average" and all(o.ndim == 1 for o in oof_list):
+    if method == "rank_average" and rank_safe and all(o.ndim == 1 for o in oof_list):
         return "rank_average", rank_average(oof_list), rank_average(test_list)
 
     if method == "none":
@@ -118,7 +182,10 @@ def run_ensemble(
         return "none", oof_list[best], test_list[best]
 
     # Default: weighted average.
-    w = softmax_weights(scores, higher_is_better)
+    if score_fn is not None:
+        w = hill_climb_weights(oof_list, y, score_fn, higher_is_better)
+    else:
+        w = softmax_weights(scores, higher_is_better)
     return "weighted_average", weighted_average(oof_list, w), weighted_average(test_list, w)
 
 

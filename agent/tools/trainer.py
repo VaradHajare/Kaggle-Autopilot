@@ -49,7 +49,11 @@ class Metric:
     higher_is_better: bool
     kind: str  # "value" | "proba" | "label"
 
-    def score(self, y_true: np.ndarray, preds: np.ndarray) -> float:
+    def score(
+        self, y_true: np.ndarray, preds: np.ndarray, *, threshold: float = 0.5
+    ) -> float:
+        """Score predictions. `threshold` only affects binary label metrics
+        (accuracy / F1), where 1D probabilities are cut into class labels."""
         n = self.name
         if n == "rmse":
             return float(np.sqrt(mean_squared_error(y_true, preds)))
@@ -63,7 +67,7 @@ class Metric:
             return float(roc_auc_score(y_true, preds, multi_class="ovr"))
         if n == "logloss":
             return float(log_loss(y_true, preds))
-        labels = _to_labels(preds)
+        labels = _to_labels(preds, threshold)
         if n == "f1":
             avg = "binary" if preds.ndim == 1 else "macro"
             return float(f1_score(y_true, labels, average=avg))
@@ -113,10 +117,53 @@ def resolve_metric(eval_metric: str, task_kind: str) -> Metric:
     return _METRICS["rmse"] if task_kind == "regression" else _METRICS["auc"]
 
 
-def _to_labels(preds: np.ndarray) -> np.ndarray:
+def _to_labels(preds: np.ndarray, threshold: float = 0.5) -> np.ndarray:
     if preds.ndim == 1:
-        return (preds > 0.5).astype(int)
+        return (preds > threshold).astype(int)
     return preds.argmax(axis=1)
+
+
+# Candidate cut-offs for binary label metrics. 0.5 is included so tuning can
+# never do worse than the default on the OOF predictions it is fit to.
+THRESHOLD_GRID = np.round(np.linspace(0.05, 0.95, 91), 4)
+
+
+def tune_threshold(
+    metric: Metric, y_true: np.ndarray, oof: np.ndarray
+) -> tuple[float, float]:
+    """Pick the probability cut-off that maximizes a binary label metric on OOF.
+
+    Returns (threshold, score_at_threshold). For anything other than a 1D binary
+    probability vector scored by a label metric (accuracy / F1) this is a no-op
+    that returns (0.5, score at 0.5). Ties keep the cut-off closest to 0.5, so
+    the default is only abandoned for a real gain.
+    """
+    oof = np.asarray(oof)
+    base = metric.score(y_true, oof)
+    if metric.kind != "label" or oof.ndim != 1:
+        return 0.5, base
+    best_t, best_s = 0.5, base
+    for t in sorted(THRESHOLD_GRID, key=lambda v: abs(v - 0.5)):
+        s = metric.score(y_true, oof, threshold=float(t))
+        if (s > best_s) if metric.higher_is_better else (s < best_s):
+            best_t, best_s = float(t), s
+    return best_t, best_s
+
+
+def encode_target(y: pd.Series, task_kind: str) -> tuple[pd.Series, list]:
+    """Map a classification target to integer codes 0..K-1 in sorted label order.
+
+    Returns (encoded, classes) where classes[code] is the original label. Kaggle
+    targets are often strings or booleans ("yes"/"no", "Class_1", True/False).
+    Several estimators (XGBoost) require integer labels, and the label metrics
+    compare thresholded integer predictions against y — so the whole pipeline
+    trains and scores on codes and decodes only when writing the submission.
+    Regression targets are returned as float with an empty class list.
+    """
+    if task_kind != "classification":
+        return pd.to_numeric(y, errors="coerce").astype(float), []
+    classes, codes = np.unique(y.to_numpy(), return_inverse=True)
+    return pd.Series(codes.astype(int), index=y.index, name=y.name), classes.tolist()
 
 
 # ----------------------------------------------------------------- estimators
