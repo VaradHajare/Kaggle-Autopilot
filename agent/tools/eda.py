@@ -10,6 +10,7 @@ correctness and broad operator coverage this implementation works in pandas;
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -78,6 +79,50 @@ def identify_target_columns(
     if not sample_cols:
         return None, []
     return sample_cols[0], sample_cols[1:]
+
+
+def resolve_label_columns(
+    targets: list[str], train_cols: list[str], test_cols: list[str],
+    id_column: str | None,
+) -> tuple[list[str], list[str]]:
+    """Map sample_submission targets onto train columns.
+
+    Returns (train_targets, submission_columns). Usually the sample's target
+    columns are train columns (submission_columns is then empty, meaning "same
+    as the targets"). Multiclass competitions often instead want one
+    probability column per class ("Class_1" ... "Class_9") while train holds a
+    single label column; that label is the column present in train but not in
+    test. Then train_targets = [label] and submission_columns = the sample's
+    per-class columns.
+    """
+    if all(t in train_cols for t in targets):
+        return targets, []
+    test_set = set(test_cols)
+    candidates = [c for c in train_cols if c not in test_set and c != id_column]
+    if len(candidates) == 1 and len(targets) >= 2:
+        return candidates, list(targets)
+    return targets, []
+
+
+def class_column_order(classes: list, columns: list[str]) -> list[int] | None:
+    """Index into `classes` for each submission column, or None if the columns
+    can't be matched to classes.
+
+    Matches a column to a class by exact name ("Class_1" == "Class_1"), then by
+    the part after the columns' shared prefix ("Class_" + "1" for label 1).
+    """
+    if len(classes) != len(columns):
+        return None
+    names = [str(c) for c in classes]
+    if set(names) == set(columns):
+        return [names.index(col) for col in columns]
+    common = os.path.commonprefix(columns)
+    # "Class_1".."Class_19" share "Class_1"; also try cutting back to "Class_".
+    for prefix in (common, re.sub(r"[0-9A-Za-z]+$", "", common)):
+        stripped = [col[len(prefix):] for col in columns]
+        if set(stripped) == set(names):
+            return [names.index(s) for s in stripped]
+    return None
 
 
 def _is_high_cardinality(s: pd.Series) -> bool:
@@ -224,6 +269,23 @@ def top_correlations(df: pd.DataFrame, top_n: int = 20) -> list[tuple[str, str, 
     return pairs[:top_n]
 
 
+def feature_row_groups(df: pd.DataFrame, exclude: set[str] | list[str]) -> np.ndarray:
+    """Integer group id per row: rows with identical feature values (ignoring
+    `exclude`, i.e. id and targets) share an id. Used to keep exact duplicates
+    in one CV fold, so a row is never validated by a model that saw its twin."""
+    cols = [c for c in df.columns if c not in set(exclude)]
+    if not cols:
+        return np.arange(len(df))
+    hashed = pd.util.hash_pandas_object(df[cols], index=False)
+    codes, _ = pd.factorize(hashed)
+    return codes
+
+
+def count_duplicate_feature_rows(df: pd.DataFrame, exclude: set[str] | list[str]) -> int:
+    groups = feature_row_groups(df, exclude)
+    return int(len(groups) - len(np.unique(groups)))
+
+
 def build_eda_summary(
     df: pd.DataFrame,
     target_columns: list[str],
@@ -245,6 +307,8 @@ def build_eda_summary(
         high_cardinality_cols=types["high_cardinality"],
         high_missing_cols=high_missing,
         duplicate_rows=int(df.duplicated().sum()),
+        duplicate_feature_rows=count_duplicate_feature_rows(
+            df, set(target_columns) | ({id_column} if id_column else set())),
         leakage_flags=leakage,
         memory_mb=float(df.memory_usage(deep=True).sum() / 1e6),
     )

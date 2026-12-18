@@ -48,3 +48,27 @@ def test_factory_selects_anthropic_when_configured():
     llm = build_llm(s)
     assert isinstance(llm, LLMClient)
     assert llm.model == s.agent_model
+
+
+def test_gemini_schema_passes_response_json_schema():
+    from types import SimpleNamespace
+
+    from agent.llm import EnsembleChoice
+    seen: dict = {}
+
+    class Models:
+        def generate_content(self, model, contents, config=None):
+            seen.update(config)
+            return SimpleNamespace(text='{"method": "rank_average"}', usage_metadata=None)
+
+    llm = GeminiLLM(api_key="t", client=SimpleNamespace(models=Models()))
+    res = llm.call_json(system="s", user="u", run_state_json="{}", default={},
+                        schema=EnsembleChoice)
+    assert res.data["method"] == "rank_average"
+    assert seen["response_json_schema"]["properties"]["method"]
+
+
+def test_default_gemini_model_matches_env_example():
+    from pathlib import Path
+    env = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
+    assert f"GEMINI_MODEL={Settings().gemini_model}" in env

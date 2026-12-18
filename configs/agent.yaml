@@ -2,6 +2,7 @@
 auto_submit: false              # safe default — requires --submit flag or set true here
 max_iterations: 3
 max_training_hours: 4
+max_run_hours: null             # wall-clock budget for a whole run (all phases/iterations)
 allow_neural: false
 token_budget: null
 
@@ -11,10 +12,16 @@ lb_poll_timeout_minutes: 10     # how long to poll for LB score before giving up
 # CV defaults
 cv_folds: 5
 cv_seed: 42
+group_column: null              # rows sharing this value stay in one fold (e.g. customer_id)
+group_duplicates: true          # rows with identical features stay in one fold
+holdout_fraction: 0.0           # e.g. 0.15: untouched rows scored once for an unbiased estimate
 
 # Optuna (timeout enforced at study level, not manual clock)
 optuna_n_trials: 50
 optuna_timeout: 3600            # seconds per model — passed to optuna.study.optimize()
+n_seeds: 3                      # final refits averaged over seeds (stochastic models only)
+parallel_models: 1              # models trained concurrently in Phase 5b
+run_baseline: true              # default-LightGBM CV score as the floor
 
 # Feature engineering
 max_features: 2000
@@ -24,6 +31,16 @@ text_svd_components: 50
 # Ensembling
 min_models_for_ensemble: 2
 ensemble_fallback: "weighted_average"
+
+# Distribution shift (Phase 3)
+adversarial_validation: true
+drift_auc_warn: 0.7
+
+# Iteration loop (Phases 7 and 9)
+iteration_gate: true            # keep a new iteration only if it beats fold noise
+gate_min_t: 1.0                 # required mean fold gain, in standard errors
+gap_std_mult: 2.0               # CV-LB gap trigger, in fold standard deviations
+ensemble_gain_std_mult: 0.25    # "blend barely helps" trigger, in fold std
 
 # Logging
 log_level: INFO

@@ -1,11 +1,11 @@
 [project]
 name = "kaggle-auto-competitor"
-version = "1.1.0"
+version = "1.2.0"
 description = "Autonomous LLM-driven agent for Kaggle competitions"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "google-genai>=0.8",
+    "google-genai>=2.0",  # response_json_schema (structured output)
     "anthropic>=0.39",
     "kaggle>=2.2",  # 2.x access-token (KGAT_) auth + typed list responses
     "pandas>=2.2",

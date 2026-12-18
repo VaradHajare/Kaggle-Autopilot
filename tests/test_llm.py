@@ -82,3 +82,82 @@ def test_call_json_quota_error_retries_then_raises_fatal():
         client.call_json(system="s", user="u", run_state_json="{}", default={})
     assert len(fake.calls) == 3  # 3 attempts with backoff
     assert len(sleeps) == 2
+
+
+# ----------------------------------------------------- structured output
+class _RecordingMessages:
+    def __init__(self, content):
+        self.content = content
+        self.calls: list = []
+
+    def create(self, **kwargs):
+        from types import SimpleNamespace
+        self.calls.append(kwargs)
+        return SimpleNamespace(content=self.content,
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+
+def test_anthropic_schema_uses_forced_tool_and_reads_tool_input():
+    from types import SimpleNamespace
+
+    from agent.llm import EnsembleChoice
+    msgs = _RecordingMessages([SimpleNamespace(type="tool_use",
+                                               input={"method": "stacking"})])
+    client = LLMClient(api_key="t", client=SimpleNamespace(messages=msgs))
+    res = client.call_json(system="s", user="u", run_state_json="{}", default={},
+                           schema=EnsembleChoice)
+    assert res.data["method"] == "stacking" and not res.fell_back
+    call = msgs.calls[0]
+    assert call["tool_choice"] == {"type": "tool", "name": "respond"}
+    assert call["tools"][0]["input_schema"]["properties"]["method"]
+
+
+def test_schema_validation_failure_falls_back():
+    from agent.llm import EnsembleChoice
+    client = LLMClient(api_key="t", client=FakeAnthropic('{"method": "blend-everything"}'))
+    res = client.call_json(system="s", user="u", run_state_json="{}",
+                           default={"method": "weighted_average"}, schema=EnsembleChoice)
+    assert res.fell_back is True
+    assert res.data == {"method": "weighted_average"}
+
+
+def test_schema_accepts_bare_list_for_single_list_field():
+    from agent.llm import ModelPlan
+    client = LLMClient(api_key="t", client=FakeAnthropic(
+        '[{"model": "LGBMClassifier", "priority": 1}]'))
+    res = client.call_json(system="s", user="u", run_state_json="{}", default=[],
+                           schema=ModelPlan)
+    assert res.data["models"][0]["model"] == "LGBMClassifier"
+
+
+def test_schema_rejected_by_provider_retries_without_it():
+    from types import SimpleNamespace
+
+    from agent.llm import EnsembleChoice
+
+    class Picky:
+        def __init__(self):
+            self.calls: list = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            if "tools" in kwargs:
+                raise ValueError("400 invalid input_schema")
+            return SimpleNamespace(content=[SimpleNamespace(text='{"method": "none"}')],
+                                   usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+    msgs = Picky()
+    client = LLMClient(api_key="t", client=SimpleNamespace(messages=msgs), sleep=lambda s: None)
+    res = client.call_json(system="s", user="u", run_state_json="{}", default={},
+                           schema=EnsembleChoice)
+    assert res.data["method"] == "none"
+    assert "tools" in msgs.calls[0] and "tools" not in msgs.calls[1]
+
+
+def test_heuristic_llm_returns_defaults_without_key():
+    from agent.llm import HeuristicLLM
+    llm = HeuristicLLM()
+    assert llm.requires_api_key is False and llm.check_credentials()
+    res = llm.call_json(system="s", user="u", run_state_json="{}", default={"x": 1})
+    assert res.data == {"x": 1} and res.fell_back
+    assert llm.total_tokens_in == 0
