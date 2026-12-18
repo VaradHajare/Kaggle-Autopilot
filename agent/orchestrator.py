@@ -3,7 +3,7 @@
 Dependency direction: orchestrator -> tools -> memory. The orchestrator owns
 RunState, persists it after each phase, and decides recoverable vs fatal failures.
 
-Currently implemented: Phase 0 (Bootstrap & Validation).
+Phases 0-8 run in sequence; Phase 9 (`plan_iteration`) picks a re-entry point.
 """
 
 from __future__ import annotations
@@ -813,21 +813,34 @@ class Orchestrator:
             scores=scores, y=y_cov, task_kind=task_kind,
             higher_is_better=metric.higher_is_better,
             seed=self.config.cv_seed, n_splits=self.config.cv_folds,
+            score_fn=metric.score,
+            # Percentile ranks are only meaningful when the metric scores ordering.
+            rank_safe=metric.name == "auc",
         )
-        blended_score = metric.score(y_cov, np.asarray(blended_oof))
         if test_pred is None:
             test_pred = test_list[best_idx]
         np.save(models_dir / "ensemble_test.npy", np.asarray(test_pred))
 
+        # Binary accuracy/F1: tune the probability cut-off on the blended OOF
+        # (a no-op returning 0.5 for every other metric).
+        untuned_score = metric.score(y_cov, np.asarray(blended_oof))
+        threshold, blended_score = train_tools.tune_threshold(
+            metric, y_cov, np.asarray(blended_oof))
+
         state.ensemble_strategy = EnsembleStrategy(
             method=used, blended_oof_score=blended_score,
+            decision_threshold=threshold,
             rationale=f"best_solo={max(scores) if metric.higher_is_better else min(scores):.5f}",
         )
+        metrics = {"blended_oof": round(blended_score, 6),
+                   "best_solo": round(scores[best_idx], 6)}
+        if threshold != 0.5:
+            metrics["decision_threshold"] = threshold
+            metrics["blended_oof_at_0.5"] = round(untuned_score, 6)
         run_log.phase("6", "Ensembling", status="COMPLETE",
                       duration_s=time.time() - t0,
                       summary=[f"method={used}", f"models={names}"],
-                      metrics={"blended_oof": round(blended_score, 6),
-                               "best_solo": round(scores[best_idx], 6)})
+                      metrics=metrics)
         state.last_completed_phase = "6"
         state.save()
         return state
@@ -861,9 +874,14 @@ class Orchestrator:
 
         label_domain = None
         if metric.kind == "label":
-            label_domain = sorted(self._load_target(state).unique().tolist())
+            # Same sorted class order encode_target used for training codes.
+            _, label_domain = train_tools.encode_target(
+                self._load_raw_target(state), task_kind)
+        threshold = (state.ensemble_strategy.decision_threshold
+                     if state.ensemble_strategy else 0.5)
         processed = sub_tools.postprocess(preds, metric_kind=metric.kind,
-                                          label_domain=label_domain)
+                                          label_domain=label_domain,
+                                          threshold=threshold)
 
         submission = sub_tools.build_submission(
             sample, id_column=state.id_column or sample.columns[0],
@@ -916,6 +934,19 @@ class Orchestrator:
             run_log.phase("8", "Leaderboard Tracking", status="SKIPPED",
                           duration_s=time.time() - t0,
                           summary=["No submission quota remaining today."])
+            state.last_completed_phase = "8"
+            state.save()
+            return state
+
+        # A later iteration can score worse than an earlier one, leaving the best
+        # submission unchanged. Re-uploading it would burn a daily slot to learn
+        # a leaderboard score we already have.
+        already = {e.submission_file for e in state.leaderboard_entries}
+        if str(best.path) in already:
+            run_log.phase("8", "Leaderboard Tracking", status="SKIPPED",
+                          duration_s=time.time() - t0,
+                          summary=[f"Best submission already submitted: {best.path.name}",
+                                   "No improvement this iteration — quota preserved."])
             state.last_completed_phase = "8"
             state.save()
             return state
@@ -984,7 +1015,9 @@ class Orchestrator:
 
         # Ensemble barely better than best solo (< 0.002) -> Phase 6.
         if state.ensemble_strategy and state.ensemble_strategy.blended_oof_score is not None:
-            solos = [r.oof_score for r in state.cv_results]
+            # ERROR results carry a placeholder 0.0, which would be the "best"
+            # solo score for a minimize metric (RMSE) and fake a large gain.
+            solos = [r.oof_score for r in state.cv_results if r.status != "ERROR"]
             if solos:
                 best_solo = max(solos) if metric.higher_is_better else min(solos)
                 gain = abs(state.ensemble_strategy.blended_oof_score - best_solo)
@@ -1001,9 +1034,16 @@ class Orchestrator:
         triggers.sort(key=lambda t: t[0])
         return triggers[0][1]
 
-    def _load_target(self, state: RunState) -> "pd.Series":
+    def _load_raw_target(self, state: RunState) -> "pd.Series":
         raw = eda_tools.load_table(state.train_path)
         return raw[state.target_columns[0]]
+
+    def _load_target(self, state: RunState) -> "pd.Series":
+        """Model-ready target: integer class codes for classification (string /
+        boolean labels break XGBoost and the label metrics), float otherwise."""
+        y, _ = train_tools.encode_target(self._load_raw_target(state),
+                                         self._task_kind(state))
+        return y
 
     def _task_kind(self, state: RunState) -> str:
         return ms_tools.infer_task_kind(

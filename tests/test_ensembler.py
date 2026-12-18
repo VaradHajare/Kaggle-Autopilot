@@ -106,3 +106,73 @@ def test_run_ensemble_stacking_falls_back_without_foldtest():
         higher_is_better=True,
     )
     assert used == "weighted_average"  # fell back
+
+
+# ----------------------------------------------------------------- hill climbing
+def _rmse(y, p):
+    return float(np.sqrt(np.mean((y - p) ** 2)))
+
+
+def test_hill_climb_ignores_useless_model_regardless_of_scale():
+    """Softmax over raw RMSEs (~30000) degenerates; hill climbing must still give
+    a pure-noise model zero weight and keep the informative one."""
+    rng = np.random.default_rng(0)
+    y = rng.normal(100_000, 30_000, 500)
+    good = y + rng.normal(0, 5_000, 500)
+    noise = rng.normal(100_000, 30_000, 500)
+    w = ens.hill_climb_weights([good, noise], y, _rmse, higher_is_better=False)
+    assert w[0] == 1.0 and w[1] == 0.0
+
+
+def test_hill_climb_rewards_diverse_models():
+    """Two equally good models with independent errors: averaging beats either,
+    so both get weight and the blend scores better than the best solo."""
+    rng = np.random.default_rng(1)
+    y = rng.normal(0, 1, 2000)
+    a = y + rng.normal(0, 0.5, 2000)
+    b = y + rng.normal(0, 0.5, 2000)
+    w = ens.hill_climb_weights([a, b], y, _rmse, higher_is_better=False)
+    assert w.min() > 0.3
+    blend = ens.weighted_average([a, b], w)
+    assert _rmse(y, blend) < min(_rmse(y, a), _rmse(y, b))
+
+
+def test_hill_climb_single_model():
+    w = ens.hill_climb_weights([np.zeros(3)], np.zeros(3), _rmse, higher_is_better=False)
+    assert w.tolist() == [1.0]
+
+
+def test_hill_climb_multiclass_probabilities():
+    from sklearn.metrics import log_loss
+
+    rng = np.random.default_rng(2)
+    y = rng.integers(0, 3, 300)
+    good = np.full((300, 3), 0.1)
+    good[np.arange(300), y] = 0.8
+    flat = np.full((300, 3), 1 / 3)
+    w = ens.hill_climb_weights([flat, good], y, log_loss, higher_is_better=False)
+    assert w[1] > w[0]
+
+
+def test_run_ensemble_weighted_uses_score_fn():
+    rng = np.random.default_rng(3)
+    y = rng.normal(0, 1, 300)
+    good, noise = y + rng.normal(0, 0.1, 300), rng.normal(0, 1, 300)
+    used, blended, pred = ens.run_ensemble(
+        "weighted_average", oof_list=[good, noise],
+        test_list=[np.array([1.0]), np.array([99.0])], foldtest_list=[None, None],
+        scores=[_rmse(y, good), _rmse(y, noise)], y=y, task_kind="regression",
+        higher_is_better=False, score_fn=_rmse,
+    )
+    assert used == "weighted_average"
+    assert pred[0] == 1.0  # noise model got zero weight
+
+
+def test_run_ensemble_rank_average_refused_for_non_ranking_metric():
+    oof = [np.array([0.2, 0.8, 0.4]), np.array([0.3, 0.7, 0.5])]
+    test = [np.array([0.5]), np.array([0.6])]
+    kw = dict(oof_list=oof, test_list=test, foldtest_list=[None, None],
+              scores=[0.9, 0.8], y=np.array([0, 1, 0]), task_kind="classification",
+              higher_is_better=True)
+    assert ens.run_ensemble("rank_average", rank_safe=False, **kw)[0] == "weighted_average"
+    assert ens.run_ensemble("rank_average", rank_safe=True, **kw)[0] == "rank_average"

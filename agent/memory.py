@@ -85,6 +85,9 @@ class EnsembleStrategy(BaseModel):
     method: str  # weighted_average | rank_average | stacking | none
     rationale: str = ""
     blended_oof_score: float | None = None
+    # Probability cut-off for binary label metrics (accuracy / F1), tuned on the
+    # blended OOF predictions. 0.5 for every other metric.
+    decision_threshold: float = 0.5
 
 
 class SubmissionRecord(BaseModel):

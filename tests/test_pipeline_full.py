@@ -229,3 +229,81 @@ def test_iteration_cv_lb_gap_triggers_5b(tmp_path, settings, config):
         timestamp=__import__("datetime").datetime.now(),
         submission_file="x", cv_score=0.9, public_lb_score=0.85, delta=-0.05)]
     assert o.plan_iteration(state) == "5b"
+
+
+def test_iteration_ignores_errored_models_for_ensemble_gain(tmp_path, settings, config):
+    """An ERROR CVResult's placeholder 0.0 must not count as the best solo score:
+    for RMSE it would be the minimum and make a real ensemble look like no gain
+    (or a huge one), firing or suppressing the Phase 6 trigger incorrectly."""
+    from agent.memory import CompetitionMeta
+    config.max_iterations = 3
+    o = Orchestrator(settings=settings, config=config,
+                     kaggle=KaggleClient(api=FakeKaggleApi()),
+                     llm=LLMClient(api_key="t", client=FakeAnthropic("{}")),
+                     runs_root=tmp_path / "runs")
+    state = RunState(slug="d", run_dir=tmp_path / "d",
+                     competition_meta=CompetitionMeta(slug="d", eval_metric="RMSE",
+                                                      problem_type="regression"))
+    state.cv_results = [CVResult(model="LGBMRegressor", oof_score=10.0),
+                        CVResult(model="Ridge", oof_score=0.0, status="ERROR")]
+    # Blend equals the only real model -> zero gain -> Phase 6 trigger fires.
+    state.ensemble_strategy = EnsembleStrategy(method="none", blended_oof_score=10.0)
+    assert o.plan_iteration(state) == "6"
+    # A genuine gain over the real solo must not trigger Phase 6.
+    state.ensemble_strategy = EnsembleStrategy(method="weighted_average",
+                                               blended_oof_score=9.0)
+    assert o.plan_iteration(state) is None
+
+
+def test_leaderboard_does_not_resubmit_same_file(orch):
+    """When a later iteration doesn't beat the best submission, Phase 8 must not
+    spend another daily slot re-uploading the already-scored file."""
+    state = orch.bootstrap("demo-comp")
+    _seed_data(state.run_dir)
+    for step in (orch.ingest, orch.eda, orch.feature_engineering, orch.model_selection,
+                 orch.feature_pruning, orch.train, orch.ensemble, orch.generate_submission):
+        step(state)
+    orch.leaderboard(state, sleep=lambda s: None)
+    assert len(state.leaderboard_entries) == 1
+    used = state.competition_meta.submissions_today
+
+    orch.leaderboard(state, sleep=lambda s: None)  # same best file again
+    assert len(state.leaderboard_entries) == 1
+    assert state.competition_meta.submissions_today == used
+    assert "already submitted" in (state.run_dir / "run_log.md").read_text(encoding="utf-8")
+
+
+def test_full_pipeline_string_labels_accuracy(tmp_path, settings, config):
+    """String class labels end to end: XGBoost trains (it rejects raw strings),
+    accuracy scores correctly, and the submission is decoded back to the
+    original labels."""
+    config.save_plots = False
+    config.optuna_n_trials = 1
+    config.cv_folds = 3
+    kaggle = KaggleClient(api=FakeKaggleApi(eval_metric="Categorization Accuracy"))
+    llm = LLMClient(api_key="t", client=FakeAnthropic("{}"))
+    o = Orchestrator(settings=settings, config=config, kaggle=kaggle, llm=llm,
+                     runs_root=tmp_path / "runs")
+    state = o.bootstrap("demo-comp")
+    rng = np.random.default_rng(0)
+    n = 120
+    df = pd.DataFrame({"id": range(n), "f1": rng.normal(size=n), "f2": rng.normal(size=n)})
+    df["label"] = np.where(df["f1"] + df["f2"] > 0, "yes", "no")
+    raw = state.run_dir / "raw"
+    df.to_csv(raw / "train.csv", index=False)
+    df.drop(columns=["label"]).head(10).to_csv(raw / "test.csv", index=False)
+    df[["id", "label"]].head(10).to_csv(raw / "sample_submission.csv", index=False)
+
+    for step in (o.ingest, o.eda, o.feature_engineering, o.model_selection,
+                 o.feature_pruning):
+        step(state)
+    state.selected_models = [ModelCandidate(model="XGBClassifier", priority=1),
+                             ModelCandidate(model="LogisticRegression", priority=2)]
+    o.train(state)
+    assert all(r.status != "ERROR" for r in state.cv_results), state.errors
+    assert all(r.oof_score > 0.7 for r in state.cv_results)
+    o.ensemble(state)
+    o.generate_submission(state)
+
+    sub = pd.read_csv(state.best_submission.path)
+    assert set(sub["label"]) <= {"yes", "no"}

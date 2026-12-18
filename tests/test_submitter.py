@@ -79,3 +79,10 @@ def test_validate_nan_and_inf():
 
 def test_submission_filename_encodes_score():
     assert sub.submission_filename("20260101_000000", 0.9321).endswith("cv0.93210.csv")
+
+
+def test_postprocess_label_respects_threshold():
+    preds = np.array([0.2, 0.35, 0.6])
+    out = sub.postprocess(preds, metric_kind="label", label_domain=["no", "yes"],
+                          threshold=0.3)
+    assert out.tolist() == ["no", "yes", "yes"]

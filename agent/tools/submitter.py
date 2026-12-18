@@ -17,12 +17,14 @@ def postprocess(
     *,
     metric_kind: str,
     label_domain: list | None = None,
+    threshold: float = 0.5,
 ) -> np.ndarray:
     """Apply metric-driven post-processing.
 
     proba  -> clip to [1e-6, 1-1e-6]
     value  -> raw floats
-    label  -> argmax/threshold mapped into label_domain
+    label  -> argmax (multiclass) or `threshold` cut (binary), mapped into
+              label_domain
     """
     preds = np.asarray(preds)
     if metric_kind == "proba":
@@ -33,7 +35,7 @@ def postprocess(
     if preds.ndim == 2:
         idx = preds.argmax(axis=1)
     else:
-        idx = (preds > 0.5).astype(int)
+        idx = (preds > threshold).astype(int)
     if label_domain is not None:
         domain = list(label_domain)
         return np.array([domain[i] if i < len(domain) else domain[-1] for i in idx])
