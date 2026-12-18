@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies (fails if uv.lock is stale; skips the heavy `deep` extra)
+        run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
+
+      # Tests mock the Kaggle and LLM APIs: no secrets or network needed.
+      # pyproject's addopts enforce the 80% coverage gate.
+      - name: Run tests
+        run: uv run --locked pytest -q
