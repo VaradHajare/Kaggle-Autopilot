@@ -16,6 +16,7 @@ from loguru import logger
 
 from agent.config import AgentConfig, Settings
 from agent.errors import AgentFatalError
+from agent.llm import HeuristicLLM
 from agent.memory import RunState
 from agent.orchestrator import Orchestrator
 
@@ -25,12 +26,13 @@ RUNS_ROOT = Path("runs")
 app = typer.Typer(add_completion=False, help="Kaggle Auto Competitor")
 
 
-def _build(settings: Settings | None = None) -> Orchestrator:
+def _build(settings: Settings | None = None, *, no_llm: bool = False) -> Orchestrator:
     settings = settings or Settings()
     config = AgentConfig.load()
     logger.remove()
     logger.add(sys.stderr, level=settings.log_level)
-    return Orchestrator(settings=settings, config=config)
+    llm = HeuristicLLM() if no_llm else None
+    return Orchestrator(settings=settings, config=config, llm=llm)
 
 
 def _run_or_die(fn) -> None:
@@ -52,6 +54,12 @@ def run(
     confirm_high_stakes: bool = typer.Option(False, "--confirm-high-stakes"),
     max_iterations: int = typer.Option(None, "--max-iterations"),
     log_level: str = typer.Option(None, "--log-level"),
+    no_llm: bool = typer.Option(
+        False, "--no-llm",
+        help="Heuristics only: replace every LLM decision with its deterministic "
+             "default (the README's ablation). No LLM key needed."),
+    max_run_hours: float = typer.Option(
+        None, "--max-run-hours", help="Wall-clock budget for the whole run."),
 ) -> None:
     """Run the full pipeline (phases 0-8, with the Phase 9 iteration loop)."""
 
@@ -59,7 +67,9 @@ def run(
         settings = Settings()
         if log_level:
             settings.log_level = log_level
-        orch = _build(settings)
+        orch = _build(settings, no_llm=no_llm)
+        if max_run_hours is not None:
+            orch.config.max_run_hours = max_run_hours
         if submit:
             orch.config.auto_submit = True
         if max_iterations is not None:
@@ -79,11 +89,14 @@ def run(
 
 
 @app.command()
-def resume(slug: str = typer.Argument(...)) -> None:
+def resume(
+    slug: str = typer.Argument(...),
+    no_llm: bool = typer.Option(False, "--no-llm", help="Heuristics only (no LLM)."),
+) -> None:
     """Resume a run from its last checkpoint."""
 
     def _go() -> None:
-        orch = _build()
+        orch = _build(no_llm=no_llm)
         state = orch.run_pipeline(slug, resume=True)
         typer.secho(f"Resumed and completed {state.slug} at phase "
                     f"{state.last_completed_phase}.", fg=typer.colors.GREEN)
@@ -113,7 +126,11 @@ def history(slug: str = typer.Argument(..., help="Competition slug")) -> None:
         if state.ensemble_strategy is not None:
             es = state.ensemble_strategy
             suffix = "" if es.blended_oof_score is None else f" (oof={es.blended_oof_score:.5f})"
+            if es.holdout_score is not None:
+                suffix += f" (holdout={es.holdout_score:.5f})"
             typer.echo(f"  Ensemble: {es.method}{suffix}")
+        if state.baseline_score is not None:
+            typer.echo(f"  Baseline (default LightGBM): {state.baseline_score:.5f}")
         for e in state.leaderboard_entries:
             lb = e.public_lb_score
             typer.echo(

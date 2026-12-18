@@ -10,6 +10,7 @@ Estimator construction lives in the trainer (Phase 5), not here.
 from __future__ import annotations
 
 from agent.memory import ModelCandidate
+from agent.metrics import metric_task
 
 # name -> (task kind, family). Used by selection and by the trainer's factory.
 MODEL_CATALOG: dict[str, tuple[str, str]] = {
@@ -25,20 +26,22 @@ MODEL_CATALOG: dict[str, tuple[str, str]] = {
     "Ridge": ("regression", "linear"),
 }
 
-_REGRESSION_METRICS = {"rmse", "mae", "rmsle", "r2", "mse", "smape", "mape"}
-_CLASSIFICATION_METRICS = {"auc", "logloss", "accuracy", "f1", "logarithmic loss", "map"}
-
 NEURAL_MIN_ROWS = 5000
 
 
 def infer_task_kind(problem_type: str, eval_metric: str, n_target_classes: int | None = None) -> str:
-    """Return 'classification' or 'regression'."""
+    """Return 'classification' or 'regression'.
+
+    An explicit problem type wins; otherwise the metric decides (RMSLE ->
+    regression, MAP@3 / QWK -> classification, ...); then the class count."""
     pt = (problem_type or "").lower()
-    em = (eval_metric or "").lower()
-    if any(k in pt for k in ("regress",)) or em in _REGRESSION_METRICS:
+    if "regress" in pt:
         return "regression"
-    if any(k in pt for k in ("class", "binary", "multiclass")) or em in _CLASSIFICATION_METRICS:
+    if any(k in pt for k in ("class", "binary", "multiclass")):
         return "classification"
+    implied = metric_task(eval_metric)
+    if implied is not None:
+        return implied
     if n_target_classes is not None:
         return "classification" if n_target_classes <= 50 else "regression"
     return "classification"

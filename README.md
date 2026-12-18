@@ -76,8 +76,18 @@ simple baselines, under a fixed compute budget.
 **Method.** Each competition is run end to end with `--submit`, using the default
 config (`cv_folds: 5`, `max_iterations: 3`, `optuna_n_trials: 50`). Scores are the
 public and private leaderboard scores from Kaggle's late-submission feature, and
-"percentile" is the position among final private leaderboard entries. A sample
-`run_log.md` from one run is in [`examples/`](examples/).
+"percentile" is the position among final private leaderboard entries. The table
+is still empty: it needs real end-to-end runs against Kaggle, which take
+credentials and compute time. Each row is two commands on the same competition:
+
+```bash
+python -m agent run <url> --submit --no-llm   # "heuristics only" column
+python -m agent run <url> --submit            # "LLM decisions" column
+```
+
+The "Baseline LightGBM" column is recorded automatically: every run scores
+default-parameter LightGBM on its CV folds before tuning (`baseline_default_lgbm`
+in `run_log.md`, `baseline_score` in `state.json`).
 
 | Competition | Task | Metric | Baseline LightGBM (defaults) | AutoGluon (best quality, same time) | Autopilot (heuristics only, no LLM) | Autopilot (LLM decisions) | Private LB percentile |
 |---|---|---|:---:|:---:|:---:|:---:|:---:|
@@ -130,6 +140,22 @@ python -m agent run <url> --force-restart
 
 # Limit number of iterations
 python -m agent run <url> --submit --max-iterations 1 --log-level DEBUG
+
+# Wall-clock budget for the whole run (all phases and iterations)
+python -m agent run <url> --max-run-hours 6
+
+# Heuristics only: every LLM decision replaced by its deterministic default.
+# No LLM key needed; this is the ablation column in Results.
+python -m agent run <url> --no-llm
+```
+
+**Docker.** The image pins the locked dependencies; credentials come from your
+`.env` at run time and nothing secret is baked in:
+
+```bash
+docker build -t kaggle-autopilot .
+docker run --rm --env-file .env -v "$PWD/runs:/app/runs" \
+    kaggle-autopilot run "https://www.kaggle.com/competitions/<slug>"
 ```
 
 By default the agent **does not submit**. Pass `--submit` (or set
@@ -200,15 +226,15 @@ flowchart TD
 |------|--------------|:---:|
 | Bootstrap | Validate URL, credentials, rules acceptance, disk space, high-stakes guard | no |
 | Ingestion | Download, unzip, detect train/test/sample_submission | no |
-| EDA | Typing, target/id column ID, time-series and leakage detection, LLM analysis | yes |
-| Feature Engineering | 15-op registry; immediate ops now, deferred encodings stored for in-fold use | yes |
+| EDA | Typing, target/id column ID (incl. per-class probability layouts), time-series, leakage and duplicate-row detection, LLM analysis (incl. a suggested group column) | yes |
+| Feature Engineering | 15-op registry; immediate ops now, deferred encodings stored for in-fold use; adversarial validation of train vs test | yes |
 | Model Selection | LLM-ranked models, filtered plus GBM hard rule, neural gate | yes |
 | Pruning | Importance probe, prune to `max_features` | no |
-| Training | Optuna search per model; deferred encodings fit **in-fold** | no |
-| Ensembling | Hill-climbed weighted avg / rank avg (AUC only) / stacking; binary-label threshold tuning | yes |
-| Submission | Map predictions to sample format, decode class labels, post-process, validate | no |
+| Training | Default-LightGBM baseline, then Optuna search per model and target on grouped CV folds; deferred encodings fit **in-fold**; final refits averaged over seeds; optional holdout; optional parallel models | no |
+| Ensembling | Hill-climbed weighted avg / rank avg (AUC only) / stacking; binary-label threshold tuning; per-fold and holdout scores | yes |
+| Submission | Keep/discard gate on later iterations; map predictions to sample format (labels, top-k labels, per-class probabilities, multiple targets, inverse log for RMSLE); validate | no |
 | Leaderboard | Submit best file (never re-submits an already-scored file), poll for public score | no |
-| Iteration | Re-enter a specific earlier phase if a trigger fires | no |
+| Iteration | Re-enter a specific earlier phase if a trigger fires (thresholds scaled by fold noise); stops at the run budget | no |
 
 ---
 
@@ -330,14 +356,26 @@ trigger fires or the iteration budget (`max_iterations`) is exhausted.
 
 The triggers:
 
-- The leaderboard disagreed with CV (gap above 0.01): retune the models (Phase 5b).
-- The blend barely beat the best single model (gain below 0.002): rebuild the
-  ensemble (Phase 6).
+- The leaderboard disagreed with CV by more than `gap_std_mult` (2) fold standard
+  deviations: retune the models (Phase 5b).
+- The blend beat the best single model by less than `ensemble_gain_std_mult`
+  (0.25) fold standard deviations: rebuild the ensemble (Phase 6).
 - The LLM suggested feature follow-ups: add new features (Phase 3).
 
-The thresholds are absolute values, so they mean different things for different
-metrics. Making them relative to fold-to-fold variance is on the
-[roadmap](#known-limitations-and-roadmap).
+The yardstick is the spread of the blend's score across CV folds, so "a big gap"
+means the same thing for AUC near 0.8 and RMSE near 30,000. When per-fold scores
+are unavailable, the old absolute thresholds (0.01 and 0.002) apply.
+
+**Keep/discard gate.** Re-running a phase does not guarantee a better result. From
+the second iteration on, Phase 7 compares the new blend with the best submission
+so far on the *same* CV folds: the mean per-fold gain must be positive and larger
+than `gate_min_t` (1.0) standard errors of the paired differences. Otherwise the
+iteration is recorded as discarded (`state.discarded_iterations`), no new file
+is written, and the best submission stands. Phase 8 never re-uploads it.
+
+**Budget.** `max_run_hours` (or `--max-run-hours`) caps the whole run. Training
+stops starting new models when it runs out (the first model always trains, so a
+submission is still produced), and no new iteration starts after it.
 
 ---
 
@@ -346,10 +384,14 @@ metrics. Making them relative to fold-to-fold variance is on the
 The LLM is invoked at exactly four decision points (EDA analysis, FE strategy,
 model ranking, ensemble method). Every call goes through one shared path in
 [agent/llm.py](agent/llm.py) that makes LLM output safe to consume. The
-orchestrator asks for a decision with a run-state snapshot and a default; the
-client adds a JSON-only instruction and makes a first attempt; if the response
-will not parse, it retries once more strictly; if that still fails, it returns the
-caller-supplied default.
+orchestrator asks for a decision with a run-state snapshot, a default, and a
+Pydantic schema (`LLMEDAAnalysis`, `FEPlan`, `ModelPlan`, `EnsembleChoice`). The
+client requests **native structured output** for that schema (Gemini
+`response_json_schema`, Anthropic forced tool use) and validates the reply
+against it; if the reply will not parse or validate, it retries once more
+strictly; if that still fails, it returns the caller-supplied default. If a
+provider rejects the schema itself, the call falls back to prompt-level JSON with
+the same local validation.
 
 Design choices that follow from "minimize LLM calls" and "fail loudly, recover
 gracefully":
@@ -367,6 +409,7 @@ gracefully":
 - **Provider is pluggable** via `build_llm(settings)`: `GeminiLLM` (default) and
   `LLMClient` (Anthropic, `claude-sonnet-4-6`). Both share `call_json`; only the
   raw transport differs, and the SDK client is injectable so tests need no key.
+  `HeuristicLLM` (`--no-llm`) returns every caller default without a model.
 
 Dataset-derived text (column names, competition descriptions) reaches the prompt,
 so treat it as untrusted input.
@@ -379,15 +422,17 @@ so treat it as untrusted input.
 |---|---|
 | [agent/orchestrator.py](agent/orchestrator.py) | Top-level phase sequencer; drives the 9-phase loop, owns `RunState` and side effects |
 | [agent/memory.py](agent/memory.py) | `RunState` Pydantic model + serialization to `state.json` |
-| [agent/llm.py](agent/llm.py) | `BaseLLM.call_json`, `GeminiLLM`, `LLMClient` (Anthropic), `build_llm` factory |
+| [agent/llm.py](agent/llm.py) | `BaseLLM.call_json` (structured output + validation), `GeminiLLM`, `LLMClient` (Anthropic), `HeuristicLLM`, response schemas, `build_llm` factory |
+| [agent/metrics.py](agent/metrics.py) | Metric resolution from Kaggle's metric name, scoring (incl. RMSLE, MAP@k, QWK, MCC), threshold tuning |
 | [agent/config.py](agent/config.py) | Typed `Settings` (env) + `AgentConfig` (yaml) + model search spaces |
 | [agent/run_log.py](agent/run_log.py) | Structured `run_log.md` writer (one entry per phase) |
 | [agent/tools/kaggle_api.py](agent/tools/kaggle_api.py) | Download, submit, leaderboard poll, metadata fetch |
 | [agent/tools/ingest.py](agent/tools/ingest.py) | Unzip, detect canonical train/test/sample files |
-| [agent/tools/eda.py](agent/tools/eda.py) | Profiling, leakage detection, time-series detection |
+| [agent/tools/eda.py](agent/tools/eda.py) | Profiling, leakage, time-series and duplicate-row detection, target/submission column layout |
+| [agent/tools/adversarial.py](agent/tools/adversarial.py) | Adversarial validation (train-vs-test AUC, drifting features) |
 | [agent/tools/feature_engineering.py](agent/tools/feature_engineering.py) | 15-operation FE registry; immediate + deferred in-fold ops |
 | [agent/tools/model_selector.py](agent/tools/model_selector.py) | Task inference, catalog filtering, GBM hard rule, neural gate |
-| [agent/tools/trainer.py](agent/tools/trainer.py) | Optuna-driven CV loop; k-fold + full-train model output |
+| [agent/tools/trainer.py](agent/tools/trainer.py) | Optuna-driven CV loop; grouped CV, holdout split, multi-seed refits, baseline; k-fold + full-train model output |
 | [agent/tools/ensembler.py](agent/tools/ensembler.py) | Weighted avg, rank avg, stacking (corrected CV scheme) |
 | [agent/tools/submitter.py](agent/tools/submitter.py) | Format validation, post-processing, submission record |
 | [configs/agent.yaml](configs/agent.yaml) | Behaviour flags (auto_submit, max_iterations, Optuna timeouts) |
@@ -409,7 +454,7 @@ re-read mid-run.
 | `LLM_PROVIDER` | `gemini` | `gemini` \| `anthropic` |
 | `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` | required | LLM key (for the active provider) |
 | `KAGGLE_USERNAME` + `KAGGLE_KEY` | required | Kaggle API credentials |
-| `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model id |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model id |
 | `AGENT_MODEL` | `claude-sonnet-4-6` | Anthropic model id |
 | `AGENT_MAX_TOKENS` | `8192` | Max output tokens per LLM call |
 | `OPTUNA_N_TRIALS` | `50` | Overrides `agent.yaml` when set |
@@ -421,6 +466,13 @@ re-read mid-run.
 (5), `cv_seed` (42), `optuna_n_trials` (50), `optuna_timeout` (3600s per model),
 `max_features` (2000), `min_models_for_ensemble` (2), `ensemble_fallback`
 (`weighted_average`), `lb_poll_timeout_minutes` (10).
+
+**Validation and iteration** ([configs/agent.yaml](configs/agent.yaml)):
+`max_run_hours` (none), `group_column` (none), `group_duplicates` (true),
+`holdout_fraction` (0.0), `n_seeds` (3), `parallel_models` (1), `run_baseline`
+(true), `adversarial_validation` (true), `drift_auc_warn` (0.7),
+`iteration_gate` (true), `gate_min_t` (1.0), `gap_std_mult` (2.0),
+`ensemble_gain_std_mult` (0.25).
 
 Everything is **deterministic by default**: all randomness uses `cv_seed`.
 
@@ -441,7 +493,10 @@ runs/<slug>/
 ├── raw/                    # downloaded + unzipped competition data
 ├── processed/              # train_fe_base.parquet, test_fe_base.parquet
 ├── models/                 # <model>_oof.npy, _test.npy, _foldtest.npy,
-│                           # _fold<k>.joblib, _fulltrain.joblib, ensemble_test.npy
+│                           # _holdout.npy, _foldholdout.npy (holdout_fraction > 0),
+│                           # _fold<k>.joblib, _fulltrain.joblib (_s<seed> for extra
+│                           # seeds), ensemble_test.npy; one subfolder per target
+│                           # in multi-target competitions
 └── submissions/            # generated submission CSVs (timestamped, CV-scored)
 ```
 
@@ -472,8 +527,10 @@ system does not do yet.
 ### Validation caveats
 
 - **Tuning and scoring share folds.** Optuna optimizes the same CV folds that
-  produce the reported CV score, which biases that score upward. A repeated or
-  nested scheme, or a final holdout, would give an unbiased estimate.
+  produce the reported CV score, which biases that score upward. Set
+  `holdout_fraction` (for example 0.15) to hold rows out of tuning, CV and
+  blending entirely; their score (`holdout` in the run log) is unbiased. It is
+  off by default because those rows then never train the final models.
 - **Feature pruning sees the whole training set.** The importance probe (Phase 5a)
   uses the target on all training rows before the CV loop starts. The effect is
   usually small, but it is selection leakage.
@@ -484,35 +541,42 @@ system does not do yet.
   CV" trigger feeds public LB information back into modeling, which invites
   public-LB overfitting. The small `max_iterations` default limits this but does
   not remove it.
-- **Grouped and duplicated rows.** Time-series data uses `TimeSeriesSplit`, but
-  there is no grouped splitter (`GroupKFold`) for datasets with repeated entities
-  or near-duplicate rows.
+- **Grouped and duplicated rows.** Exact duplicate feature rows are kept in one
+  fold automatically, and `group_column` (or an LLM-suggested entity column with
+  enough distinct values) groups folds by entity. *Near*-duplicates (rows that
+  differ only slightly) are not detected.
+- **Distribution shift is reported, not corrected.** Adversarial validation flags
+  drifting features in the run log; the agent does not drop or reweight them.
 
 ### Roadmap
 
 - [ ] Benchmark table in [Results](#results), including the LLM-vs-heuristics
-  ablation
-- [ ] Keep/discard gate for iterations: accept a change only if CV improves by
-  more than fold-to-fold noise (paired comparison across folds), otherwise revert
-- [ ] Express iteration thresholds relative to fold standard deviation instead of
-  fixed absolute values
-- [ ] Nested or repeated CV for the reported score, and a final holdout check
-- [ ] Fast baseline phase up front, so every later change is measured against a
-  floor
-- [ ] Adversarial validation to detect train/test distribution shift
-- [ ] `GroupKFold` support and duplicate-row detection in EDA
-- [x] Tune decision thresholds for binary accuracy / F1 metrics
+  ablation (the tooling is in place: `--no-llm` and the automatic baseline; it
+  needs real Kaggle runs)
+- [x] Keep/discard gate for iterations: accept a change only if CV improves by
+  more than fold-to-fold noise (paired comparison across folds)
+- [x] Express iteration thresholds relative to fold standard deviation
+- [x] Final holdout check for an unbiased score (`holdout_fraction`)
+- [ ] Nested or repeated CV for the reported score
+- [x] Fast baseline up front (default LightGBM), so every later result is
+  measured against a floor
+- [x] Adversarial validation to detect train/test distribution shift
+- [x] Grouped CV (`GroupKFold` / `StratifiedGroupKFold`) and duplicate-row
+  detection in EDA
+- [x] Tune decision thresholds for binary label metrics (accuracy, F1, MCC, ...)
 - [x] Metric-driven blend weights (Caruana ensemble selection) instead of a
   scale-dependent softmax over CV scores
-- [ ] Metric-aware behavior: optimize the competition's actual metric (e.g.
-  RMSLE, MAP@k) rather than the closest built-in one
-- [ ] Multi-seed averaging for the final models
-- [ ] Native structured output (JSON schema or tool calling) with Pydantic
-  validation of LLM decisions, replacing prompt-level JSON enforcement
-- [ ] Parallel model training and a wall-clock budget that spans all phases
+- [x] Optimize the competition's actual metric: RMSLE/MSLE (log-target
+  training), MAPE, MSE, MAP@k (top-k submissions), QWK, MCC, balanced accuracy,
+  normalized Gini
+- [x] Multi-target competitions and per-class probability submissions
+- [x] Multi-seed averaging for the final models
+- [x] Native structured output (JSON schema or tool calling) with Pydantic
+  validation of LLM decisions
+- [x] Parallel model training and a wall-clock budget that spans all phases
 - [x] CI workflow that runs the test suite and coverage gate
   ([.github/workflows/ci.yml](.github/workflows/ci.yml))
-- [ ] Docker image
+- [x] Docker image ([Dockerfile](Dockerfile)), built and smoke-tested in CI
 
 Scope is currently tabular competitions (classification and regression). Image,
 text-only, and sequence competitions are out of scope.

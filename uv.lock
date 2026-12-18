@@ -1166,7 +1166,7 @@ wheels = [
 
 [[package]]
 name = "kaggle-auto-competitor"
-version = "1.1.0"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
@@ -1209,7 +1209,7 @@ dev = [
 requires-dist = [
     { name = "anthropic", specifier = ">=0.39" },
     { name = "catboost", specifier = ">=1.2" },
-    { name = "google-genai", specifier = ">=0.8" },
+    { name = "google-genai", specifier = ">=2.0" },
     { name = "joblib", specifier = ">=1.4" },
     { name = "kaggle", specifier = ">=2.2" },
     { name = "lightgbm", specifier = ">=4.3" },

@@ -4,10 +4,12 @@ Per model: an Optuna study (study-level timeout, not a manual clock) with an
 early-stopping heuristic, CV with deferred target/group encoding fit IN-FOLD,
 then a full-train refit. Artifacts written per model:
 
-  <name>_oof.npy        OOF predictions (k-fold)
-  <name>_test.npy       test predictions from the full-train model
-  <name>_fold<k>.joblib one model per fold (used for correct stacking)
-  <name>_fulltrain.joblib
+  <name>_oof.npy          OOF predictions (k-fold, averaged over seeds)
+  <name>_test.npy         test predictions from the full-train model(s)
+  <name>_foldtest.npy     fold-averaged test predictions (stacking input)
+  <name>_holdout.npy / <name>_foldholdout.npy   same, for the holdout rows
+  <name>_fold<k>.joblib   one model per fold (used for correct stacking)
+  <name>_fulltrain.joblib (extra seeds add a _s<seed> suffix)
 
 The in-fold encoding path is mandatory: deferred ops are fit on each fold's
 training rows only — never on full train inside the CV loop.
@@ -22,18 +24,26 @@ import joblib
 import numpy as np
 import optuna
 import pandas as pd
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    log_loss,
-    mean_absolute_error,
-    mean_squared_error,
-    r2_score,
-    roc_auc_score,
+from sklearn.model_selection import (
+    GroupKFold,
+    GroupShuffleSplit,
+    KFold,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+    TimeSeriesSplit,
+    train_test_split,
 )
-from sklearn.model_selection import KFold, StratifiedKFold, TimeSeriesSplit
 
 from agent.memory import CVResult, FEOperation
+from agent.metrics import (  # noqa: F401 — re-exported
+    THRESHOLD_GRID,
+    Metric,
+    lookup_metric,
+    metric_task,
+    resolve_metric,
+    to_labels,
+    tune_threshold,
+)
 from agent.tools.feature_engineering import apply_deferred_op
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -43,114 +53,14 @@ EARLY_STOP_REL = 0.15
 
 
 # ----------------------------------------------------------------- metrics
-@dataclass
-class Metric:
-    name: str
-    higher_is_better: bool
-    kind: str  # "value" | "proba" | "label"
-
-    def score(
-        self, y_true: np.ndarray, preds: np.ndarray, *, threshold: float = 0.5
-    ) -> float:
-        """Score predictions. `threshold` only affects binary label metrics
-        (accuracy / F1), where 1D probabilities are cut into class labels."""
-        n = self.name
-        if n == "rmse":
-            return float(np.sqrt(mean_squared_error(y_true, preds)))
-        if n == "mae":
-            return float(mean_absolute_error(y_true, preds))
-        if n == "r2":
-            return float(r2_score(y_true, preds))
-        if n == "auc":
-            if preds.ndim == 1:
-                return float(roc_auc_score(y_true, preds))
-            return float(roc_auc_score(y_true, preds, multi_class="ovr"))
-        if n == "logloss":
-            return float(log_loss(y_true, preds))
-        labels = _to_labels(preds, threshold)
-        if n == "f1":
-            avg = "binary" if preds.ndim == 1 else "macro"
-            return float(f1_score(y_true, labels, average=avg))
-        return float(accuracy_score(y_true, labels))  # accuracy default
+# Metric resolution and scoring live in agent.metrics; re-exported here because
+# the trainer is where callers have always found them.
+_to_labels = to_labels
 
 
-_METRICS = {
-    "rmse": Metric("rmse", False, "value"),
-    "mae": Metric("mae", False, "value"),
-    "r2": Metric("r2", True, "value"),
-    "auc": Metric("auc", True, "proba"),
-    "logloss": Metric("logloss", False, "proba"),
-    "accuracy": Metric("accuracy", True, "label"),
-    "f1": Metric("f1", True, "label"),
-}
-
-
-def resolve_metric(eval_metric: str, task_kind: str) -> Metric:
-    key = (eval_metric or "").strip().lower().replace(" ", "")
-    aliases = {
-        "rootmeansquarederror": "rmse", "meanabsoluteerror": "mae",
-        "logarithmicloss": "logloss", "areaunderthecurve": "auc",
-        "rocauc": "auc",
-    }
-    key = aliases.get(key, key)
-    if key in _METRICS:
-        return _METRICS[key]
-
-    # Kaggle phrases metric names freely ("Categorization Accuracy", "Mean F1
-    # Score", "Area Under Curve", ...). Detect the family by substring so a
-    # label-based metric is never mis-resolved to a proba metric — which would
-    # write probabilities into an accuracy/F1 submission and score ~0 on the LB.
-    substrings = (
-        ("rmse", "rmse"), ("rootmeansquared", "rmse"),
-        ("mae", "mae"), ("meanabsolute", "mae"),
-        ("r2", "r2"),
-        ("logloss", "logloss"), ("logarithmicloss", "logloss"),
-        ("crossentropy", "logloss"),
-        ("auc", "auc"), ("areaunder", "auc"),
-        ("f1", "f1"),
-        ("accuracy", "accuracy"),
-    )
-    for needle, name in substrings:
-        if needle in key:
-            return _METRICS[name]
-
-    return _METRICS["rmse"] if task_kind == "regression" else _METRICS["auc"]
-
-
-def _to_labels(preds: np.ndarray, threshold: float = 0.5) -> np.ndarray:
-    if preds.ndim == 1:
-        return (preds > threshold).astype(int)
-    return preds.argmax(axis=1)
-
-
-# Candidate cut-offs for binary label metrics. 0.5 is included so tuning can
-# never do worse than the default on the OOF predictions it is fit to.
-THRESHOLD_GRID = np.round(np.linspace(0.05, 0.95, 91), 4)
-
-
-def tune_threshold(
-    metric: Metric, y_true: np.ndarray, oof: np.ndarray
-) -> tuple[float, float]:
-    """Pick the probability cut-off that maximizes a binary label metric on OOF.
-
-    Returns (threshold, score_at_threshold). For anything other than a 1D binary
-    probability vector scored by a label metric (accuracy / F1) this is a no-op
-    that returns (0.5, score at 0.5). Ties keep the cut-off closest to 0.5, so
-    the default is only abandoned for a real gain.
-    """
-    oof = np.asarray(oof)
-    base = metric.score(y_true, oof)
-    if metric.kind != "label" or oof.ndim != 1:
-        return 0.5, base
-    best_t, best_s = 0.5, base
-    for t in sorted(THRESHOLD_GRID, key=lambda v: abs(v - 0.5)):
-        s = metric.score(y_true, oof, threshold=float(t))
-        if (s > best_s) if metric.higher_is_better else (s < best_s):
-            best_t, best_s = float(t), s
-    return best_t, best_s
-
-
-def encode_target(y: pd.Series, task_kind: str) -> tuple[pd.Series, list]:
+def encode_target(
+    y: pd.Series, task_kind: str, *, log_target: bool = False
+) -> tuple[pd.Series, list]:
     """Map a classification target to integer codes 0..K-1 in sorted label order.
 
     Returns (encoded, classes) where classes[code] is the original label. Kaggle
@@ -158,10 +68,15 @@ def encode_target(y: pd.Series, task_kind: str) -> tuple[pd.Series, list]:
     Several estimators (XGBoost) require integer labels, and the label metrics
     compare thresholded integer predictions against y — so the whole pipeline
     trains and scores on codes and decodes only when writing the submission.
-    Regression targets are returned as float with an empty class list.
+    Regression targets are returned as float with an empty class list; with
+    `log_target` (RMSLE) they are log1p-transformed, negatives clipped to 0 as
+    the metric itself requires.
     """
     if task_kind != "classification":
-        return pd.to_numeric(y, errors="coerce").astype(float), []
+        values = pd.to_numeric(y, errors="coerce").astype(float)
+        if log_target:
+            values = np.log1p(values.clip(lower=0))
+        return values, []
     classes, codes = np.unique(y.to_numpy(), return_inverse=True)
     return pd.Series(codes.astype(int), index=y.index, name=y.name), classes.tolist()
 
@@ -225,9 +140,53 @@ def sample_params(trial: optuna.Trial, space: dict) -> dict:
 
 
 # ----------------------------------------------------------------- CV
-def make_cv(task_kind: str, is_time_series: bool, n_splits: int, seed: int):
+class GroupedCV:
+    """A group-aware splitter that remembers its groups.
+
+    Every consumer in the pipeline calls `cv.split(X, y)` without groups; this
+    wrapper supplies the stored group labels so rows of one entity (or exact
+    duplicates) always share a fold, without threading groups through every
+    call site. Also accepted by sklearn's `cross_val_predict` as a splitter.
+    """
+
+    def __init__(self, base, groups: np.ndarray) -> None:
+        self.base = base
+        self.groups = np.asarray(groups)
+        self._folds: list[tuple[np.ndarray, np.ndarray]] | None = None
+
+    def split(self, X, y=None, groups=None):
+        if len(self.groups) != len(X):
+            raise ValueError(
+                f"GroupedCV has {len(self.groups)} group labels but got {len(X)} rows."
+            )
+        # Folds are computed once and reused: every Optuna trial, refit and
+        # scoring pass re-splits, and StratifiedGroupKFold loops over groups in
+        # Python. Group validity doesn't depend on y, so a cached split stays
+        # correct for every target.
+        if self._folds is None:
+            self._folds = list(self.base.split(X, y, self.groups))
+        yield from self._folds
+
+    def get_n_splits(self, X=None, y=None, groups=None) -> int:
+        return self.base.get_n_splits()
+
+
+def make_cv(
+    task_kind: str, is_time_series: bool, n_splits: int, seed: int,
+    groups: np.ndarray | None = None,
+):
+    """The CV splitter. Time series -> forward-chaining; grouped data ->
+    StratifiedGroupKFold (classification) / GroupKFold (regression); else
+    shuffled (stratified) k-fold. Grouping is ignored for time series, and when
+    there are fewer distinct groups than folds."""
     if is_time_series:
         return TimeSeriesSplit(n_splits=n_splits)
+    if groups is not None and len(np.unique(groups)) >= n_splits:
+        if task_kind == "classification":
+            base = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        else:
+            base = GroupKFold(n_splits=n_splits)
+        return GroupedCV(base, groups)
     if task_kind == "classification":
         return StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     return KFold(n_splits=n_splits, shuffle=True, random_state=seed)
@@ -247,6 +206,50 @@ def covered_mask(cv, y) -> np.ndarray:
     mask = np.zeros(n, dtype=bool)
     for _, va_idx in cv.split(np.empty((n, 1)), y):
         mask[va_idx] = True
+    return mask
+
+
+def fold_scores(metric: Metric, cv, y, preds, *, threshold: float = 0.5) -> list[float]:
+    """Metric on each validation fold of `cv` — the fold-to-fold spread is the
+    noise yardstick for the iteration gate and the Phase 9 thresholds."""
+    y_np = np.asarray(y)
+    preds = np.asarray(preds)
+    out: list[float] = []
+    for _, va_idx in cv.split(np.empty((len(y_np), 1)), y_np):
+        try:
+            out.append(metric.score(y_np[va_idx], preds[va_idx], threshold=threshold))
+        except ValueError:  # e.g. a single class in a tiny fold for AUC
+            continue
+    return out
+
+
+def holdout_mask(
+    y: pd.Series, fraction: float, *, task_kind: str, seed: int,
+    groups: np.ndarray | None = None, is_time_series: bool = False,
+) -> np.ndarray:
+    """Deterministic boolean mask of holdout rows (True = held out).
+
+    Time series: the LAST rows (a random holdout would train on the future).
+    Otherwise stratified for classification and group-aware when groups are
+    given (an entity is either entirely held out or not at all). Recomputed
+    from the same inputs wherever it is needed, so it is never stored.
+    """
+    n = len(y)
+    mask = np.zeros(n, dtype=bool)
+    if fraction <= 0:
+        return mask
+    if is_time_series:
+        mask[n - max(1, int(round(n * fraction))):] = True
+        return mask
+    idx = np.arange(n)
+    if groups is not None:
+        splitter = GroupShuffleSplit(n_splits=1, test_size=fraction, random_state=seed)
+        _, hold = next(splitter.split(idx, y, groups))
+    else:
+        stratify = y if task_kind == "classification" else None
+        _, hold = train_test_split(idx, test_size=fraction, random_state=seed,
+                                   stratify=stratify)
+    mask[hold] = True
     return mask
 
 
@@ -270,6 +273,42 @@ def _augment(
     return out
 
 
+def cross_validate(
+    name: str, params: dict, X: pd.DataFrame, y: pd.Series, raw_train: pd.DataFrame,
+    deferred_ops: list[FEOperation], task_kind: str, cv, *, seed: int = 42,
+) -> tuple[np.ndarray, list, list[np.ndarray]]:
+    """K-fold fit with in-fold deferred encodings.
+
+    Returns (oof, fold_models, fold_train_indices). Deferred ops are fit on each
+    fold's training rows only.
+    """
+    oof = _alloc_oof(y, X, task_kind)
+    fold_models = []
+    fold_tr_indices: list[np.ndarray] = []
+    for tr_idx, va_idx in cv.split(X, y):
+        Xtr = _augment(X.iloc[tr_idx], raw_train.iloc[tr_idx],
+                       raw_train.iloc[tr_idx], y.iloc[tr_idx], deferred_ops)
+        Xva = _augment(X.iloc[va_idx], raw_train.iloc[va_idx],
+                       raw_train.iloc[tr_idx], y.iloc[tr_idx], deferred_ops)
+        est = build_estimator(name, params, seed=seed)
+        est.fit(Xtr, y.iloc[tr_idx])
+        oof[va_idx] = _predict(est, Xva, task_kind)
+        fold_models.append(est)
+        fold_tr_indices.append(tr_idx)
+    return oof, fold_models, fold_tr_indices
+
+
+# Estimators whose fit depends on the seed; deterministic ones (linear models)
+# gain nothing from seed averaging.
+_STOCHASTIC = ("LGBM", "XGB", "CatBoost", "RandomForest")
+
+
+def seeds_for(name: str, n_seeds: int, base_seed: int = 42) -> list[int]:
+    if n_seeds > 1 and name.startswith(_STOCHASTIC):
+        return [base_seed + j for j in range(n_seeds)]
+    return [base_seed]
+
+
 # ----------------------------------------------------------------- training
 @dataclass
 class TrainArtifacts:
@@ -277,6 +316,7 @@ class TrainArtifacts:
     oof: np.ndarray
     test_pred: np.ndarray | None
     fold_test_preds: list[np.ndarray] = field(default_factory=list)
+    holdout_pred: np.ndarray | None = None
 
 
 def train_model(
@@ -296,27 +336,21 @@ def train_model(
     n_trials: int = 50,
     timeout: int | None = 3600,
     best_prior_score: float | None = None,
+    n_seeds: int = 1,
+    X_holdout: pd.DataFrame | None = None,
+    raw_holdout: pd.DataFrame | None = None,
+    target: str | None = None,
+    sampler_seed: int = 42,
 ) -> TrainArtifacts:
-    """Optuna-tune `name`, refit on full train, persist artifacts, return results."""
+    """Optuna-tune `name`, refit on full train, persist artifacts, return results.
+
+    After tuning, the CV and full-train refits are repeated for each seed in
+    `seeds_for(name, n_seeds)` and averaged. Each evaluation set (test and,
+    optionally, holdout) gets fold-averaged predictions (the stacking input,
+    `<name>_fold<set>.npy`) and full-train predictions (`<name>_<set>.npy`).
+    """
     models_dir.mkdir(parents=True, exist_ok=True)
     direction = "maximize" if metric.higher_is_better else "minimize"
-
-    def run_cv(params: dict) -> tuple[np.ndarray, list, list]:
-        oof = (np.zeros(len(y)) if task_kind != "classification"
-               else _alloc_oof(y, X, task_kind))
-        fold_models = []
-        fold_tr_indices: list[np.ndarray] = []
-        for tr_idx, va_idx in cv.split(X, y):
-            Xtr = _augment(X.iloc[tr_idx], raw_train.iloc[tr_idx],
-                           raw_train.iloc[tr_idx], y.iloc[tr_idx], deferred_ops)
-            Xva = _augment(X.iloc[va_idx], raw_train.iloc[va_idx],
-                           raw_train.iloc[tr_idx], y.iloc[tr_idx], deferred_ops)
-            est = build_estimator(name, params)
-            est.fit(Xtr, y.iloc[tr_idx])
-            oof[va_idx] = _predict(est, Xva, task_kind)
-            fold_models.append(est)
-            fold_tr_indices.append(tr_idx)
-        return oof, fold_models, fold_tr_indices
 
     # --- Optuna study with early-stopping callback.
     # Score only rows that were actually validated. For k-fold this is every row;
@@ -328,7 +362,8 @@ def train_model(
 
     def objective(trial: optuna.Trial) -> float:
         params = sample_params(trial, space)
-        oof, _, _ = run_cv(params)
+        oof, _, _ = cross_validate(name, params, X, y, raw_train, deferred_ops,
+                                   task_kind, cv)
         s = metric.score(y_np[covered], oof[covered])
         trial_scores.append(s)
         return s
@@ -345,38 +380,60 @@ def train_model(
             pruned_early["flag"] = True
             study.stop()
 
-    study = optuna.create_study(direction=direction)
+    study = optuna.create_study(direction=direction,
+                                sampler=optuna.samplers.TPESampler(seed=sampler_seed))
     study.optimize(objective, n_trials=n_trials, timeout=timeout, callbacks=[early_stop])
-
     best_params = study.best_params
-    # --- Refit CV with best params to produce OOF + per-fold models + fold test preds.
-    oof, fold_models, fold_tr_indices = run_cv(best_params)
-    fold_test_preds: list[np.ndarray] = []
-    for k, (est, tr_idx) in enumerate(zip(fold_models, fold_tr_indices)):
-        joblib.dump(est, models_dir / f"{name}_fold{k}.joblib")
-        if X_test is not None:
-            # Encode the test set with THIS fold's training rows only, matching
-            # exactly what the fold model saw at fit time. Using the full-train
-            # encoding here would feed the fold model a distribution it was never
-            # trained on and corrupt the stacking meta-test features.
-            Xte = _augment(X_test, raw_test, raw_train.iloc[tr_idx],
-                           y.iloc[tr_idx], deferred_ops)
-            fold_test_preds.append(_predict(est, Xte, task_kind))
-    if fold_test_preds:
-        # Fold-averaged test predictions — the correct stacking inference input.
-        np.save(models_dir / f"{name}_foldtest.npy", np.mean(fold_test_preds, axis=0))
 
-    # --- Full-train refit (deferred ops fit on full train).
-    Xfull = _augment(X, raw_train, raw_train, y, deferred_ops)
-    full_est = build_estimator(name, best_params)
-    full_est.fit(Xfull, y)
-    joblib.dump(full_est, models_dir / f"{name}_fulltrain.joblib")
+    eval_sets = {
+        k: v for k, v in {"test": (X_test, raw_test),
+                          "holdout": (X_holdout, raw_holdout)}.items()
+        if v[0] is not None
+    }
+    seeds = seeds_for(name, n_seeds)
+    oof_sum = None
+    fold_sum: dict[str, list[np.ndarray]] = {k: [] for k in eval_sets}
+    full_sum: dict[str, np.ndarray] = {}
+    for j, seed in enumerate(seeds):
+        # --- CV refit with best params: OOF + per-fold models + fold eval preds.
+        oof, fold_models, fold_tr_indices = cross_validate(
+            name, best_params, X, y, raw_train, deferred_ops, task_kind, cv, seed=seed)
+        oof_sum = oof if oof_sum is None else oof_sum + oof
+        suffix = "" if j == 0 else f"_s{seed}"
+        for k, (est, tr_idx) in enumerate(zip(fold_models, fold_tr_indices)):
+            joblib.dump(est, models_dir / f"{name}_fold{k}{suffix}.joblib")
+            for set_name, (X_e, raw_e) in eval_sets.items():
+                # Encode with THIS fold's training rows only, matching exactly
+                # what the fold model saw at fit time; the full-train encoding
+                # would feed it a distribution it was never trained on and
+                # corrupt the stacking meta-test features.
+                X_aug = _augment(X_e, raw_e, raw_train.iloc[tr_idx],
+                                 y.iloc[tr_idx], deferred_ops)
+                pred = _predict(est, X_aug, task_kind)
+                if j == 0:
+                    fold_sum[set_name].append(pred)
+                else:
+                    fold_sum[set_name][k] = fold_sum[set_name][k] + pred
 
-    test_pred = None
-    if X_test is not None:
-        Xte = _augment(X_test, raw_test, raw_train, y, deferred_ops)
-        test_pred = _predict(full_est, Xte, task_kind)
-        np.save(models_dir / f"{name}_test.npy", test_pred)
+        # --- Full-train refit (deferred ops fit on full train).
+        Xfull = _augment(X, raw_train, raw_train, y, deferred_ops)
+        full_est = build_estimator(name, best_params, seed=seed)
+        full_est.fit(Xfull, y)
+        joblib.dump(full_est, models_dir / f"{name}_fulltrain{suffix}.joblib")
+        for set_name, (X_e, raw_e) in eval_sets.items():
+            pred = _predict(full_est, _augment(X_e, raw_e, raw_train, y, deferred_ops),
+                            task_kind)
+            full_sum[set_name] = pred if set_name not in full_sum else full_sum[set_name] + pred
+
+    n = len(seeds)
+    oof = oof_sum / n
+    fold_preds = {k: [p / n for p in v] for k, v in fold_sum.items()}
+    full_preds = {k: v / n for k, v in full_sum.items()}
+    for set_name in eval_sets:
+        # Fold-averaged predictions — the correct stacking inference input.
+        np.save(models_dir / f"{name}_fold{set_name}.npy",
+                np.mean(fold_preds[set_name], axis=0))
+        np.save(models_dir / f"{name}_{set_name}.npy", full_preds[set_name])
     np.save(models_dir / f"{name}_oof.npy", oof)
 
     final_score = metric.score(y_np[covered], oof[covered])
@@ -386,8 +443,25 @@ def train_model(
         status="PRUNED_EARLY" if pruned_early["flag"] else "COMPLETE",
         best_params=best_params,
         n_trials=len(study.trials),
+        target=target,
+        fold_scores=fold_scores(metric, cv, y_np, oof),
     )
-    return TrainArtifacts(result, oof, test_pred, fold_test_preds)
+    return TrainArtifacts(
+        result, oof, full_preds.get("test"), fold_preds.get("test", []),
+        full_preds.get("holdout"),
+    )
+
+
+def baseline_score(
+    *, X: pd.DataFrame, y: pd.Series, raw_train: pd.DataFrame,
+    deferred_ops: list[FEOperation], task_kind: str, metric: Metric, cv,
+) -> float:
+    """CV score of default-parameter LightGBM on the same folds and features:
+    the floor that tuning, ensembling and iterations must beat."""
+    name = "LGBMClassifier" if task_kind == "classification" else "LGBMRegressor"
+    oof, _, _ = cross_validate(name, {}, X, y, raw_train, deferred_ops, task_kind, cv)
+    covered = covered_mask(cv, y)
+    return metric.score(y.to_numpy()[covered], oof[covered])
 
 
 def _alloc_oof(y: pd.Series, X: pd.DataFrame, task_kind: str) -> np.ndarray:

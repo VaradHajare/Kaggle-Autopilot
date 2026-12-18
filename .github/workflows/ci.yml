@@ -37,3 +37,14 @@ jobs:
       # pyproject's addopts enforce the 80% coverage gate.
       - name: Run tests
         run: uv run --locked pytest -q
+
+  docker:
+    name: Docker image builds and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t kaggle-autopilot:ci .
+      - name: Smoke test the CLI inside the image
+        run: docker run --rm kaggle-autopilot:ci run --help

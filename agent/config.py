@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     # Gemini (Google AI Studio)
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-2.5-flash"
 
     # Anthropic (kept for later — flip llm_provider to "anthropic" to use)
     anthropic_api_key: str | None = None
@@ -88,13 +88,34 @@ class AgentConfig(BaseModel):
     allow_neural: bool = False
     token_budget: int | None = None
 
+    # Wall-clock budget for a whole `run` invocation (all phases, all
+    # iterations). None = unlimited; max_training_hours still caps Phase 5b.
+    max_run_hours: float | None = None
+
     lb_poll_timeout_minutes: int = 10
 
     cv_folds: int = 5
     cv_seed: int = 42
+    # Rows sharing a value here always land in the same CV fold (customer id,
+    # patient id, ...). The LLM's EDA analysis may also suggest one.
+    group_column: str | None = None
+    # Put rows with identical feature values in the same fold, so a duplicate
+    # can't be validated by a model that trained on its twin.
+    group_duplicates: bool = True
+    # Fraction of train held out from tuning, CV and blending, scored once at
+    # the end for an unbiased estimate. 0 disables (all rows train the models).
+    holdout_fraction: float = 0.0
 
     optuna_n_trials: int = 50
     optuna_timeout: int = 3600
+    # Final models (after tuning) are refit with this many seeds and averaged.
+    # Applies to stochastic estimators only (GBMs, random forests).
+    n_seeds: int = 3
+    # Models trained concurrently in Phase 5b (each estimator uses one core).
+    parallel_models: int = 1
+    # Score default-parameter LightGBM before tuning: the floor every later
+    # result is compared against.
+    run_baseline: bool = True
 
     max_features: int = 2000
     text_tfidf_max_features: int = 500
@@ -102,6 +123,19 @@ class AgentConfig(BaseModel):
 
     min_models_for_ensemble: int = 2
     ensemble_fallback: str = "weighted_average"
+
+    # Train-vs-test classifier on the model-ready features (Phase 3).
+    adversarial_validation: bool = True
+    drift_auc_warn: float = 0.7
+
+    # Iteration keep/discard gate: a later iteration's submission is kept only
+    # if its per-fold CV beats the best so far by more than gate_min_t standard
+    # errors of the paired fold differences.
+    iteration_gate: bool = True
+    gate_min_t: float = 1.0
+    # Phase 9 triggers, as multiples of the blend's fold-to-fold std.
+    gap_std_mult: float = 2.0
+    ensemble_gain_std_mult: float = 0.25
 
     log_level: str = "INFO"
     save_plots: bool = True

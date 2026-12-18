@@ -46,6 +46,8 @@ class EDASummary(BaseModel):
     high_cardinality_cols: list[str] = Field(default_factory=list)
     high_missing_cols: list[str] = Field(default_factory=list)
     duplicate_rows: int = 0
+    # Rows whose feature values (ignoring id and targets) repeat another row's.
+    duplicate_feature_rows: int = 0
     leakage_flags: list[str] = Field(default_factory=list)
     memory_mb: float = 0.0
 
@@ -57,6 +59,8 @@ class LLMEDAAnalysis(BaseModel):
     anomaly_flags: list[str] = Field(default_factory=list)
     fe_directions: list[str] = Field(default_factory=list)
     fe_followups: list[str] = Field(default_factory=list)
+    # Entity column whose rows must share a CV fold (e.g. customer_id).
+    group_column: str | None = None
 
 
 class FEOperation(BaseModel):
@@ -79,6 +83,9 @@ class CVResult(BaseModel):
     status: str = "COMPLETE"  # COMPLETE | PRUNED_EARLY | SKIPPED | ERROR
     best_params: dict[str, Any] = Field(default_factory=dict)
     n_trials: int = 0
+    # Target column this model predicts (multi-target competitions only).
+    target: str | None = None
+    fold_scores: list[float] = Field(default_factory=list)
 
 
 class EnsembleStrategy(BaseModel):
@@ -88,6 +95,14 @@ class EnsembleStrategy(BaseModel):
     # Probability cut-off for binary label metrics (accuracy / F1), tuned on the
     # blended OOF predictions. 0.5 for every other metric.
     decision_threshold: float = 0.5
+    # Per-target thresholds for multi-target competitions.
+    decision_thresholds: dict[str, float] = Field(default_factory=dict)
+    # Blend score on each CV fold (mean over targets): the noise yardstick for
+    # the iteration gate and the Phase 9 thresholds.
+    fold_scores: list[float] = Field(default_factory=list)
+    per_target_scores: dict[str, float] = Field(default_factory=dict)
+    # Score on the untouched holdout rows (holdout_fraction > 0).
+    holdout_score: float | None = None
 
 
 class SubmissionRecord(BaseModel):
@@ -95,6 +110,8 @@ class SubmissionRecord(BaseModel):
     cv_score: float
     timestamp: datetime
     public_lb_score: float | None = None
+    fold_scores: list[float] = Field(default_factory=list)
+    iteration: int = 0
 
 
 class LeaderboardEntry(BaseModel):
@@ -125,6 +142,9 @@ class RunState(BaseModel):
     is_time_series: bool = False
     target_columns: list[str] = Field(default_factory=list)
     id_column: str | None = None
+    # Submission columns when they differ from target_columns: one probability
+    # column per class for a single multiclass label. Empty = same as targets.
+    submission_columns: list[str] = Field(default_factory=list)
 
     # Phase 1 — ingested file paths (relative to run_dir/raw).
     train_path: Path | None = None
@@ -143,6 +163,15 @@ class RunState(BaseModel):
     # Whether the eval metric is maximized (AUC/accuracy) or minimized (RMSE/logloss).
     # Set once the metric is resolved in Phase 5b; drives best-submission selection.
     metric_higher_is_better: bool | None = None
+    # Default-parameter LightGBM CV score (mean over targets): the floor.
+    baseline_score: float | None = None
+    # How CV folds were grouped: "column:<name>", "duplicates", or None.
+    cv_grouping: str | None = None
+    # Adversarial validation (Phase 3): train-vs-test AUC and drifting features.
+    adversarial_auc: float | None = None
+    drift_features: list[str] = Field(default_factory=list)
+    # Iterations whose result the keep/discard gate rejected.
+    discarded_iterations: list[int] = Field(default_factory=list)
 
     submission_paths: list[SubmissionRecord] = Field(default_factory=list)
 
